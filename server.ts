@@ -46,28 +46,47 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-const GEMINI_CANDIDATE_MODELS = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
+const GEMINI_CANDIDATE_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
 const modelCooldownUntil = new Map<string, number>();
 
+function getErrorStatus(err: unknown): number | undefined {
+  return (err as { status?: number })?.status;
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err ?? '');
+}
+
+function isAuthOrKeyError(err: unknown): boolean {
+  const msg = getErrorMessage(err);
+  const status = getErrorStatus(err);
+  return (
+    status === 400 ||
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|PERMISSION_DENIED|API key not valid|unauthorized/i.test(msg)
+  );
+}
+
 function isQuotaExhaustedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  const status = (err as { status?: number })?.status;
+  const msg = getErrorMessage(err);
+  const status = getErrorStatus(err);
   return status === 429 || /429|RESOURCE_EXHAUSTED|quota exceeded/i.test(msg);
 }
 
 function isTransientCapacityError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  const status = (err as { status?: number })?.status;
+  const msg = getErrorMessage(err);
+  const status = getErrorStatus(err);
   return status === 503 || /503|UNAVAILABLE|high demand|overloaded/i.test(msg);
 }
 
 function isTimeoutError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const msg = getErrorMessage(err);
   return /GEMINI_TIMEOUT|AbortError|timed out|timeout/i.test(msg);
 }
 
 function parseRetryDelayMs(err: unknown): number {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const msg = getErrorMessage(err);
   const match = msg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
   if (match) {
     const sec = Number(match[1]);
@@ -82,20 +101,39 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseModelJson<T>(raw: string): T {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned) as T;
+}
+
 async function generateJsonWithFallback(
   ai: GoogleGenAI,
   buildParams: (modelName: string) => Parameters<typeof ai.models.generateContent>[0],
   options: { timeoutMs?: number; allow503Retry?: boolean } = {}
-): Promise<{ text: string; quotaExhausted: boolean }> {
+): Promise<{
+  text: string;
+  modelUsed?: string;
+  quotaExhausted: boolean;
+  errorStatus?: number;
+  errorMessage?: string;
+}> {
   const now = Date.now();
-  const timeoutMs = options.timeoutMs ?? 4500;
+  const timeoutMs = options.timeoutMs ?? 10000;
   const allow503Retry = options.allow503Retry ?? false;
   let sawQuotaExhausted = false;
+  let lastErrorStatus: number | undefined;
+  let lastErrorMessage: string | undefined;
 
   for (const modelName of GEMINI_CANDIDATE_MODELS) {
     const blockedUntil = modelCooldownUntil.get(modelName) ?? 0;
     if (blockedUntil > now) {
       sawQuotaExhausted = true;
+      lastErrorStatus = 429;
+      lastErrorMessage = 'Gemini API quota temporarily cooling down.';
       continue;
     }
 
@@ -104,10 +142,11 @@ async function generateJsonWithFallback(
       let timerId: ReturnType<typeof setTimeout> | undefined;
       try {
         const reqParams = buildParams(modelName);
-        if (modelName === 'gemini-4-hydrogen' && reqParams.config && !reqParams.config.thinkingConfig) {
+        reqParams.config = reqParams.config ?? {};
+        if (modelName === 'gemini-4-hydrogen' && !reqParams.config.thinkingConfig) {
           reqParams.config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
-        if (reqParams.config && !reqParams.config.abortSignal) {
+        if (!reqParams.config.abortSignal) {
           reqParams.config.abortSignal = AbortSignal.timeout(timeoutMs);
         }
 
@@ -119,16 +158,31 @@ async function generateJsonWithFallback(
         ]);
         const text = (response.text ?? '').trim();
         if (text) {
-          return { text, quotaExhausted: false };
+          return { text, modelUsed: modelName, quotaExhausted: false };
         }
         break;
       } catch (err) {
+        const errStatus = getErrorStatus(err);
+        const errMsg = getErrorMessage(err);
+        lastErrorStatus = errStatus;
+        lastErrorMessage = errMsg;
+
+        if (isAuthOrKeyError(err)) {
+          return {
+            text: '',
+            quotaExhausted: false,
+            errorStatus: errStatus ?? 403,
+            errorMessage: errMsg,
+          };
+        }
         if (isQuotaExhaustedError(err)) {
           sawQuotaExhausted = true;
+          lastErrorStatus = 429;
           modelCooldownUntil.set(modelName, Date.now() + parseRetryDelayMs(err));
           break;
         }
         if (isTimeoutError(err)) {
+          lastErrorStatus = 504;
           modelCooldownUntil.set(modelName, Date.now() + 2 * 60 * 1000);
           break;
         }
@@ -137,6 +191,7 @@ async function generateJsonWithFallback(
             await sleepMs(450);
             continue;
           }
+          lastErrorStatus = 503;
           modelCooldownUntil.set(modelName, Date.now() + 2 * 60 * 1000);
           break;
         }
@@ -147,7 +202,12 @@ async function generateJsonWithFallback(
     }
   }
 
-  return { text: '', quotaExhausted: sawQuotaExhausted };
+  return {
+    text: '',
+    quotaExhausted: sawQuotaExhausted,
+    errorStatus: lastErrorStatus,
+    errorMessage: lastErrorMessage,
+  };
 }
 
 async function queryEthRpc(method: string, params: unknown[]): Promise<unknown> {
@@ -436,11 +496,13 @@ async function runGeminiThreatAnalysis(params: {
       );
     }
 
-    const { text: responseText } = await generateJsonWithFallback(ai, (modelName) => ({
-      model: modelName,
-      contents: contextLines.join('\n'),
-      config: {
-        systemInstruction: `You are CryptoGuard 360, a deterministic and transparent Web3 cybersecurity risk engine.
+    const { text: responseText } = await generateJsonWithFallback(
+      ai,
+      (modelName) => ({
+        model: modelName,
+        contents: contextLines.join('\n'),
+        config: {
+          systemInstruction: `You are CryptoGuard 360, a deterministic and transparent Web3 cybersecurity risk engine.
 
 TASK RULES:
 1. For WALLET ADDRESSES:
@@ -455,44 +517,46 @@ TASK RULES:
    - Write ALL human-readable fields (summaryHeadline, formalVerdict, criteria[].label, criteria[].detail, methodologySteps[]) strictly in the Requested Output Language (${languageName(lang)}).
    - Keep enum values exact: riskLevel in ["safe","suspicious","critical"], criteria[].severity in ["pass","warning","critical"].
    - Never claim you can magically recover stolen crypto or reverse blockchain transactions.`,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            riskLevel: { type: Type.STRING, enum: ['safe', 'suspicious', 'critical'] },
-            riskScore: { type: Type.INTEGER },
-            summaryHeadline: { type: Type.STRING },
-            formalVerdict: { type: Type.STRING },
-            criteria: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  label: { type: Type.STRING },
-                  detail: { type: Type.STRING },
-                  weight: { type: Type.INTEGER },
-                  triggered: { type: Type.BOOLEAN },
-                  severity: { type: Type.STRING, enum: ['pass', 'warning', 'critical'] },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              riskLevel: { type: Type.STRING, enum: ['safe', 'suspicious', 'critical'] },
+              riskScore: { type: Type.INTEGER },
+              summaryHeadline: { type: Type.STRING },
+              formalVerdict: { type: Type.STRING },
+              criteria: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    label: { type: Type.STRING },
+                    detail: { type: Type.STRING },
+                    weight: { type: Type.INTEGER },
+                    triggered: { type: Type.BOOLEAN },
+                    severity: { type: Type.STRING, enum: ['pass', 'warning', 'critical'] },
+                  },
+                  required: ['id', 'label', 'detail', 'weight', 'triggered', 'severity'],
                 },
-                required: ['id', 'label', 'detail', 'weight', 'triggered', 'severity'],
+              },
+              methodologySteps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
               },
             },
-            methodologySteps: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
+            required: ['riskLevel', 'riskScore', 'summaryHeadline', 'formalVerdict', 'criteria', 'methodologySteps'],
           },
-          required: ['riskLevel', 'riskScore', 'summaryHeadline', 'formalVerdict', 'criteria', 'methodologySteps'],
         },
-      },
-    }));
+      }),
+      { timeoutMs: 10000, allow503Retry: true }
+    );
 
     if (!responseText) {
       return null;
     }
 
-    const parsed = JSON.parse(responseText) as GeminiAnalysisOutput;
+    const parsed = parseModelJson<GeminiAnalysisOutput>(responseText);
     if (analysisCache.size >= 200) {
       const oldestKey = analysisCache.keys().next().value;
       if (oldestKey) analysisCache.delete(oldestKey);
@@ -1291,7 +1355,10 @@ async function handleChat(req: Request, res: Response) {
     }
 
     if (!hasValidGeminiKey()) {
-      return res.json(buildFallbackChatReply(message, uiLanguage));
+      return res.status(503).json({
+        error:
+          'Gemini API key is not configured. Please add GEMINI_API_KEY in the Settings > Secrets panel to enable the AI Safety Assistant.',
+      });
     }
 
     const ai = getGeminiClient();
@@ -1306,7 +1373,7 @@ async function handleChat(req: Request, res: Response) {
       ? `Previous conversation:\n${formattedHistory}\n\nLatest user message:\n${message}`
       : message;
 
-    const { text: responseText } = await generateJsonWithFallback(
+    const { text: responseText, errorStatus, errorMessage } = await generateJsonWithFallback(
       ai,
       (modelName) => ({
         model: modelName,
@@ -1319,15 +1386,16 @@ CRITICAL LANGUAGE DETECTION RULE:
 2. Reply 100% natively in that exact same language and script as the user's latest message. (Only fall back to ${languageName(uiLanguage)} if the message is purely a bare 0x hash with no words.)
 
 CAPABILITIES:
+- Answer general cryptocurrency, blockchain, wallet, and Web3 security questions directly, clearly, and accurately (even if the user has minor typos like "crytpo").
 - Explain cryptocurrency scams clearly (unlimited token approval / Permit2 drainers, seed phrase phishing, address poisoning, fake airdrops/KYC suspension lures, honeypot rug pulls).
 - Analyze pasted suspicious SMS/WhatsApp/Telegram messages, URLs, or wallet situations and highlight concrete red flags.
 - Guide users through defensive actions (revoking token approvals via Revoke.cash, isolating funds to hardware cold storage, capturing transaction hashes & screenshots).
 - Help victims prepare structured cybercrime reports for cybercrime.gov.in and Helpline 1930.
 
 MANDATORY LIMITATION REMINDER:
-- ALWAYS include a clear reminder in the user's detected language stating that CryptoGuard 360 cannot recover lost funds or freeze blockchains directly, and advise victims to report immediately at cybercrime.gov.in or call helpline 1930.
+- ALWAYS include a clear short reminder at the end in the user's detected language stating that CryptoGuard 360 cannot recover lost funds or freeze blockchains directly, and advise victims to report active fraud at cybercrime.gov.in or call helpline 1930.
 
-Keep your reply clear, structured, empathetic, and concise.`,
+Keep your reply clear, structured, helpful, and concise.`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1345,22 +1413,38 @@ Keep your reply clear, structured, empathetic, and concise.`,
           },
         },
       }),
-      { timeoutMs: 7000, allow503Retry: true }
+      { timeoutMs: 15000, allow503Retry: true }
     );
 
     if (!responseText) {
-      return res.json(buildFallbackChatReply(message, uiLanguage));
+      if (errorStatus === 400 || errorStatus === 401 || errorStatus === 403) {
+        return res.status(errorStatus).json({
+          error:
+            'Gemini API key is invalid or lacks permission. Please verify GEMINI_API_KEY in the Settings > Secrets panel.',
+        });
+      }
+      if (errorStatus === 429) {
+        return res.status(429).json({
+          error:
+            'Gemini API quota or rate limit exceeded (429). Please wait a moment or check your billing/quota in Settings > Secrets.',
+        });
+      }
+      return res.status(502).json({
+        error: errorMessage || 'AI Assistant could not reach Gemini right now. Please try again.',
+      });
     }
 
-    const parsed = JSON.parse(responseText) as {
+    const parsed = parseModelJson<{
       detectedLanguage?: string;
       reply?: string;
-    };
+    }>(responseText);
 
     const detected = detectTypedLanguage(message, uiLanguage);
     let reply = (parsed.reply ?? '').trim();
     if (!reply) {
-      return res.json(buildFallbackChatReply(message, uiLanguage));
+      return res.status(502).json({
+        error: 'Received an empty response from Gemini. Please retry your message.',
+      });
     }
 
     // Guarantee cybercrime.gov.in & 1930 limitation reminder is always present in detected language
@@ -1372,13 +1456,11 @@ Keep your reply clear, structured, empathetic, and concise.`,
       detectedLanguage: parsed.detectedLanguage || detected.label,
       reply,
     });
-  } catch {
-    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-    const uiLanguage = typeof req.body?.uiLanguage === 'string' ? req.body.uiLanguage : 'en';
-    if (!message) {
-      return res.status(400).json({ error: 'Message cannot be empty.' });
-    }
-    return res.json(buildFallbackChatReply(message, uiLanguage));
+  } catch (err) {
+    const msg = getErrorMessage(err);
+    return res.status(500).json({
+      error: msg || 'AI Assistant encountered an unexpected error.',
+    });
   }
 }
 
